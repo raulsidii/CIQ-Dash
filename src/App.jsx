@@ -54,43 +54,48 @@ const formatDateSafe = (dateStr) => {
   return `${months[+month - 1]} ${+day}`;
 };
 
+const detectDelimiter = (line) => {
+  const tabCount = (line.match(/\t/g) || []).length;
+  const commaCount = (line.match(/,/g) || []).length;
+  const semiCount = (line.match(/;/g) || []).length;
+  if (tabCount >= commaCount && tabCount >= semiCount) return '\t';
+  if (semiCount > commaCount) return ';';
+  return ',';
+};
+
+const splitDelimited = (line, delimiter) => {
+  const values = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+    const nextChar = line[i + 1];
+    if (char === '"') {
+      if (!inQuotes) { inQuotes = true; }
+      else if (nextChar === '"') { current += '"'; i++; }
+      else { inQuotes = false; }
+    } else if (char === delimiter && !inQuotes) {
+      values.push(current.trim());
+      current = '';
+    } else {
+      current += char;
+    }
+  }
+  values.push(current.trim());
+  return values;
+};
+
+const stripQuotes = (s) => (s || '').replace(/^["']|["']$/g, '').trim();
+
 const parseCSV = (text) => {
   const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const lines = normalized.trim().split('\n').filter(line => line.trim());
   if (lines.length < 2) return [];
 
-  const firstLine = lines[0];
-  const tabCount = (firstLine.match(/\t/g) || []).length;
-  const commaCount = (firstLine.match(/,/g) || []).length;
-  const semiCount = (firstLine.match(/;/g) || []).length;
+  const delimiter = detectDelimiter(lines[0]);
+  const parseLine = (line) => splitDelimited(line, delimiter);
 
-  let delimiter = ',';
-  if (tabCount >= commaCount && tabCount >= semiCount) delimiter = '\t';
-  else if (semiCount > commaCount) delimiter = ';';
-
-  const parseLine = (line) => {
-    const values = [];
-    let current = '';
-    let inQuotes = false;
-    for (let i = 0; i < line.length; i++) {
-      const char = line[i];
-      const nextChar = line[i + 1];
-      if (char === '"') {
-        if (!inQuotes) { inQuotes = true; }
-        else if (nextChar === '"') { current += '"'; i++; }
-        else { inQuotes = false; }
-      } else if (char === delimiter && !inQuotes) {
-        values.push(current.trim());
-        current = '';
-      } else {
-        current += char;
-      }
-    }
-    values.push(current.trim());
-    return values;
-  };
-
-  const headers = parseLine(lines[0]).map(h => h.replace(/^["']|["']$/g, '').trim());
+  const headers = parseLine(lines[0]).map(stripQuotes);
   const dateKey = headers.find(h => h.toLowerCase().includes('transaction') && h.toLowerCase().includes('date'));
   const shareKey = headers.find(h => h.toLowerCase().includes('developer') && h.toLowerCase().includes('share'));
 
@@ -107,7 +112,7 @@ const parseCSV = (text) => {
     if (values.length < headers.length / 2) continue;
 
     const obj = {};
-    headers.forEach((h, idx) => { obj[h] = (values[idx] || '').replace(/^["']|["']$/g, '').trim(); });
+    headers.forEach((h, idx) => { obj[h] = stripQuotes(values[idx]); });
 
     if (!dateKey || !obj[dateKey]) continue;
     if (!/\d{4}-\d{2}-\d{2}/.test(obj[dateKey])) continue;
@@ -120,8 +125,41 @@ const parseCSV = (text) => {
   return rows;
 };
 
+// Garmin sales reports append a returns section after the transaction rows:
+//   App ID,Title,Number of Returns
+//   45ff0f74-...,Roulette,1
+// parseCSV discards these short rows, so we extract them separately here.
+const parseReturns = (text) => {
+  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+
+  const headerIdx = lines.findIndex(l => /number of returns/i.test(l));
+  if (headerIdx === -1) return [];
+
+  const delimiter = detectDelimiter(lines[headerIdx]);
+  const header = splitDelimited(lines[headerIdx], delimiter).map(h => stripQuotes(h).toLowerCase());
+  const idIdx = header.findIndex(h => h.includes('app id') || h === 'id');
+  const titleIdx = header.findIndex(h => h.includes('title'));
+  const countIdx = header.findIndex(h => h.includes('return'));
+
+  const returns = [];
+  for (let i = headerIdx + 1; i < lines.length; i++) {
+    if (!lines[i] || !lines[i].trim()) break; // blank line ends the section
+    const values = splitDelimited(lines[i], delimiter).map(stripQuotes);
+    const count = parseInt(values[countIdx >= 0 ? countIdx : values.length - 1], 10);
+    if (isNaN(count)) break; // non-data row → end of section
+    returns.push({
+      appId: idIdx >= 0 ? values[idIdx] : (values[0] || ''),
+      title: (titleIdx >= 0 ? values[titleIdx] : values[1]) || 'Unknown App',
+      count,
+    });
+  }
+  return returns;
+};
+
 export default function SkiPinDashboard() {
   const [rawData, setRawData] = useState([]);
+  const [returns, setReturns] = useState([]);
+  const [baselineData, setBaselineData] = useState([]);
   const [hoveredCountry, setHoveredCountry] = useState(null);
   const [error, setError] = useState(null);
   const [debugInfo, setDebugInfo] = useState(null);
@@ -137,11 +175,30 @@ export default function SkiPinDashboard() {
         const parsed = parseCSV(event.target.result);
         if (parsed.length === 0) { setError('No valid data rows found. Check CSV format.'); return; }
         setRawData(parsed);
+        setReturns(parseReturns(event.target.result));
         setDebugInfo(`Loaded ${parsed.length} transactions`);
       } catch (err) { setError(`Parse error: ${err.message}`); }
     };
     reader.onerror = () => setError('Failed to read file');
     reader.readAsText(file);
+  }, []);
+
+  const handleBaselineUpload = useCallback((e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setError(null);
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      try {
+        const parsed = parseCSV(event.target.result);
+        if (parsed.length === 0) { setError('No valid data in baseline file'); return; }
+        setBaselineData(parsed);
+        setDebugInfo(`Baseline loaded: ${parsed.length} transactions`);
+      } catch (err) { setError(`Baseline parse error: ${err.message}`); }
+    };
+    reader.onerror = () => setError('Failed to read baseline file');
+    reader.readAsText(file);
+    e.target.value = '';
   }, []);
 
   const handlePaste = useCallback((e) => {
@@ -153,6 +210,7 @@ export default function SkiPinDashboard() {
         const parsed = parseCSV(text);
         if (parsed.length === 0) { setError('No valid data found in pasted content'); return; }
         setRawData(parsed);
+        setReturns(parseReturns(text));
         setDebugInfo(`Loaded ${parsed.length} transactions from clipboard`);
       } catch (err) { setError(`Parse error: ${err.message}`); }
     }
@@ -167,7 +225,7 @@ export default function SkiPinDashboard() {
           setError(null);
           try {
             const parsed = parseCSV(text);
-            if (parsed.length > 0) { setRawData(parsed); setDebugInfo(`Loaded ${parsed.length} transactions from clipboard`); }
+            if (parsed.length > 0) { setRawData(parsed); setReturns(parseReturns(text)); setDebugInfo(`Loaded ${parsed.length} transactions from clipboard`); }
           } catch (err) { setError(`Parse error: ${err.message}`); }
         }
       }
@@ -359,137 +417,225 @@ export default function SkiPinDashboard() {
     return { totalRevenue, totalSales, avgSale, dailyData, cumulativeData, countryData, weeklyData, dayOfWeekData, hourlyData, forecastData, forecastSummary, dowMultipliers, appList, hasMultipleApps };
   }, [rawData, selectedApp]);
 
+  const comparison = useMemo(() => {
+    if (!baselineData.length || !rawData.length) return null;
+
+    const aggregate = (rows) => {
+      const apps = new Map();
+      let totalRevenue = 0;
+      let totalSales = 0;
+      let firstDate = null, lastDate = null;
+      rows.forEach(r => {
+        const title = r['Title'] || 'Unknown App';
+        const rev = parseFloat(r['Developer Share'] || 0);
+        if (!apps.has(title)) apps.set(title, { title, sales: 0, revenue: 0 });
+        const entry = apps.get(title);
+        entry.sales++;
+        entry.revenue += rev;
+        totalRevenue += rev;
+        totalSales++;
+        const d = getDateString(r['Transaction Date']);
+        if (d) {
+          if (!firstDate || d < firstDate) firstDate = d;
+          if (!lastDate || d > lastDate) lastDate = d;
+        }
+      });
+      return { apps, totalRevenue, totalSales, firstDate, lastDate };
+    };
+
+    const base = aggregate(baselineData);
+    const curr = aggregate(rawData);
+
+    const allTitles = new Set([...base.apps.keys(), ...curr.apps.keys()]);
+    const appDiffs = [];
+    allTitles.forEach(title => {
+      const b = base.apps.get(title) || { sales: 0, revenue: 0 };
+      const c = curr.apps.get(title) || { sales: 0, revenue: 0 };
+      appDiffs.push({
+        title,
+        baselineSales: b.sales,
+        baselineRevenue: b.revenue,
+        currentSales: c.sales,
+        currentRevenue: c.revenue,
+        deltaSales: c.sales - b.sales,
+        deltaRevenue: c.revenue - b.revenue,
+        isNew: b.sales === 0 && c.sales > 0,
+        pctSales: b.sales > 0 ? ((c.sales - b.sales) / b.sales) * 100 : null,
+      });
+    });
+    appDiffs.sort((a, b) => b.deltaSales - a.deltaSales || b.deltaRevenue - a.deltaRevenue);
+
+    return {
+      base,
+      curr,
+      appDiffs,
+      deltaTotalSales: curr.totalSales - base.totalSales,
+      deltaTotalRevenue: curr.totalRevenue - base.totalRevenue,
+      newApps: appDiffs.filter(d => d.isNew).length,
+    };
+  }, [baselineData, rawData]);
+
+  const returnStats = useMemo(() => {
+    if (!returns.length) return null;
+    const relevant = selectedApp === 'all' ? returns : returns.filter(r => r.title === selectedApp);
+    if (!relevant.length) return null;
+
+    const salesByTitle = {};
+    rawData.forEach(r => {
+      const title = r['Title'] || 'Unknown App';
+      salesByTitle[title] = (salesByTitle[title] || 0) + 1;
+    });
+
+    const byTitle = {};
+    relevant.forEach(r => {
+      if (!byTitle[r.title]) byTitle[r.title] = { title: r.title, appId: r.appId, count: 0 };
+      byTitle[r.title].count += r.count;
+    });
+
+    const apps = Object.values(byTitle).map(a => {
+      const sales = salesByTitle[a.title] || 0;
+      return { ...a, sales, rate: sales > 0 ? (a.count / sales) * 100 : null };
+    }).sort((a, b) => b.count - a.count);
+
+    return { totalReturns: apps.reduce((sum, a) => sum + a.count, 0), apps };
+  }, [returns, rawData, selectedApp]);
+
   const formatDate = formatDateSafe;
 
   const loadSampleData = () => {
     const sampleCSV = `Transaction Date\tSettlement Date\tTitle\tDeveloper Name\tCountry of Sale\tDeveloper Share\tShare Currency
-2025-12-01 09:15:22 UTC\t2025-12-03 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-01 14:22:11 UTC\t2025-12-03 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.78\tUSD
-2025-12-02 08:45:33 UTC\t2025-12-04 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2025-12-02 11:30:45 UTC\t2025-12-04 06:00:00 UTC\tSample App C\tSample Dev\tUS\t3.40\tUSD
-2025-12-02 16:20:18 UTC\t2025-12-04 06:00:00 UTC\tSample App C\tSample Dev\tDE\t3.82\tUSD
-2025-12-03 10:11:55 UTC\t2025-12-05 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.05\tUSD
-2025-12-03 19:44:02 UTC\t2025-12-05 06:00:00 UTC\tSample App C\tSample Dev\tCA\t3.95\tUSD
-2025-12-04 07:33:28 UTC\t2025-12-06 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-04 12:15:44 UTC\t2025-12-06 06:00:00 UTC\tSample App B\tSample Dev\tFR\t3.71\tUSD
-2025-12-05 08:22:17 UTC\t2025-12-08 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-05 15:40:33 UTC\t2025-12-08 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.85\tUSD
-2025-12-05 21:55:09 UTC\t2025-12-08 06:00:00 UTC\tSample App C\tSample Dev\tUS\t3.40\tUSD
-2025-12-06 10:28:41 UTC\t2025-12-09 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2025-12-07 09:17:55 UTC\t2025-12-10 06:00:00 UTC\tSample App A\tSample Dev\tJP\t3.12\tUSD
-2025-12-07 14:33:22 UTC\t2025-12-10 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-08 11:45:18 UTC\t2025-12-11 06:00:00 UTC\tSample App B\tSample Dev\tGB\t3.76\tUSD
-2025-12-08 16:22:05 UTC\t2025-12-11 06:00:00 UTC\tSample App C\tSample Dev\tDE\t3.88\tUSD
-2025-12-09 08:55:33 UTC\t2025-12-12 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-09 13:40:27 UTC\t2025-12-12 06:00:00 UTC\tSample App A\tSample Dev\tCA\t4.02\tUSD
-2025-12-10 10:15:44 UTC\t2025-12-13 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-10 17:28:11 UTC\t2025-12-13 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2025-12-11 09:33:55 UTC\t2025-12-14 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.11\tUSD
-2025-12-12 08:17:22 UTC\t2025-12-15 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-12 14:45:09 UTC\t2025-12-15 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.79\tUSD
-2025-12-12 19:22:33 UTC\t2025-12-15 06:00:00 UTC\tSample App B\tSample Dev\tDE\t3.84\tUSD
-2025-12-13 11:55:17 UTC\t2025-12-16 06:00:00 UTC\tSample App C\tSample Dev\tUS\t3.40\tUSD
-2025-12-14 10:28:44 UTC\t2025-12-17 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-14 15:33:28 UTC\t2025-12-17 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-15 09:17:55 UTC\t2025-12-18 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.87\tUSD
-2025-12-15 14:40:11 UTC\t2025-12-18 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2025-12-16 08:22:33 UTC\t2025-12-19 06:00:00 UTC\tSample App A\tSample Dev\tFR\t3.68\tUSD
-2025-12-16 12:55:47 UTC\t2025-12-19 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-17 10:33:22 UTC\t2025-12-20 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-17 16:17:09 UTC\t2025-12-20 06:00:00 UTC\tSample App B\tSample Dev\tCH\t4.08\tUSD
-2025-12-18 09:45:55 UTC\t2025-12-21 06:00:00 UTC\tSample App A\tSample Dev\tCA\t3.98\tUSD
-2025-12-18 14:28:33 UTC\t2025-12-21 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-19 11:17:22 UTC\t2025-12-22 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.81\tUSD
-2025-12-19 15:55:44 UTC\t2025-12-22 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2025-12-20 08:33:17 UTC\t2025-12-23 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-20 13:40:28 UTC\t2025-12-23 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.83\tUSD
-2025-12-21 10:22:55 UTC\t2025-12-24 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-22 09:17:33 UTC\t2025-12-26 06:00:00 UTC\tSample App A\tSample Dev\tJP\t3.15\tUSD
-2025-12-22 14:45:11 UTC\t2025-12-26 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-22 18:28:44 UTC\t2025-12-26 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2025-12-23 11:55:22 UTC\t2025-12-27 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.02\tUSD
-2025-12-24 08:33:55 UTC\t2025-12-28 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-24 15:17:09 UTC\t2025-12-28 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.74\tUSD
-2025-12-26 10:45:33 UTC\t2025-12-29 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-26 14:22:17 UTC\t2025-12-29 06:00:00 UTC\tSample App B\tSample Dev\tDE\t3.86\tUSD
-2025-12-27 09:55:44 UTC\t2025-12-30 06:00:00 UTC\tSample App A\tSample Dev\tCA\t4.05\tUSD
-2025-12-27 16:33:28 UTC\t2025-12-30 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-28 11:17:55 UTC\t2025-12-31 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-28 15:40:22 UTC\t2025-12-31 06:00:00 UTC\tSample App A\tSample Dev\tFR\t3.72\tUSD
-2025-12-29 10:28:33 UTC\t2026-01-02 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.89\tUSD
-2025-12-29 14:55:11 UTC\t2026-01-02 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2025-12-30 08:45:44 UTC\t2026-01-03 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-30 13:22:09 UTC\t2026-01-03 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.08\tUSD
-2025-12-31 10:17:55 UTC\t2026-01-04 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2025-12-31 15:33:28 UTC\t2026-01-04 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.77\tUSD
-2026-01-01 11:45:22 UTC\t2026-01-05 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-01 16:28:55 UTC\t2026-01-05 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-02 09:55:33 UTC\t2026-01-06 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.84\tUSD
-2026-01-02 14:17:44 UTC\t2026-01-06 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2026-01-03 10:33:17 UTC\t2026-01-07 06:00:00 UTC\tSample App A\tSample Dev\tCA\t3.99\tUSD
-2026-01-03 15:45:28 UTC\t2026-01-07 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-03 19:22:55 UTC\t2026-01-07 06:00:00 UTC\tSample App A\tSample Dev\tJP\t3.18\tUSD
-2026-01-04 08:55:11 UTC\t2026-01-08 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-04 13:17:33 UTC\t2026-01-08 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.12\tUSD
-2026-01-04 17:40:44 UTC\t2026-01-08 06:00:00 UTC\tSample App B\tSample Dev\tGB\t3.75\tUSD
-2026-01-05 10:28:22 UTC\t2026-01-09 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-05 14:55:55 UTC\t2026-01-09 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.86\tUSD
-2026-01-06 09:33:17 UTC\t2026-01-10 06:00:00 UTC\tSample App A\tSample Dev\tFR\t3.69\tUSD
-2026-01-06 15:17:28 UTC\t2026-01-10 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-07 11:45:44 UTC\t2026-01-11 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-07 16:22:33 UTC\t2026-01-11 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2026-01-08 10:55:11 UTC\t2026-01-12 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.80\tUSD
-2026-01-08 14:33:55 UTC\t2026-01-12 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-08 18:17:22 UTC\t2026-01-12 06:00:00 UTC\tSample App A\tSample Dev\tCA\t4.01\tUSD
-2026-01-09 09:45:33 UTC\t2026-01-13 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-09 13:28:44 UTC\t2026-01-13 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.91\tUSD
-2026-01-10 10:17:55 UTC\t2026-01-14 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.06\tUSD
-2026-01-10 15:55:22 UTC\t2026-01-14 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2026-01-11 11:33:17 UTC\t2026-01-15 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-11 16:45:28 UTC\t2026-01-15 06:00:00 UTC\tSample App A\tSample Dev\tJP\t3.21\tUSD
-2026-01-12 09:22:55 UTC\t2026-01-16 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-12 14:17:33 UTC\t2026-01-16 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.82\tUSD
-2026-01-12 18:40:11 UTC\t2026-01-16 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.88\tUSD
-2026-01-13 10:55:44 UTC\t2026-01-17 06:00:00 UTC\tSample App B\tSample Dev\tCA\t3.96\tUSD
-2026-01-14 09:33:22 UTC\t2026-01-18 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-14 15:17:55 UTC\t2026-01-18 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-15 11:45:33 UTC\t2026-01-19 06:00:00 UTC\tSample App A\tSample Dev\tFR\t3.73\tUSD
-2026-01-15 16:28:17 UTC\t2026-01-19 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.09\tUSD
-2026-01-16 10:22:44 UTC\t2026-01-20 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-16 14:55:28 UTC\t2026-01-20 06:00:00 UTC\tSample App B\tSample Dev\tDE\t3.83\tUSD
-2026-01-17 09:17:55 UTC\t2026-01-21 06:00:00 UTC\tSample App A\tSample Dev\tCA\t4.04\tUSD
-2026-01-17 13:33:11 UTC\t2026-01-21 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-17 17:45:33 UTC\t2026-01-21 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.76\tUSD
-2026-01-18 10:28:22 UTC\t2026-01-22 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-18 15:55:44 UTC\t2026-01-22 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.85\tUSD
-2026-01-19 11:17:17 UTC\t2026-01-23 06:00:00 UTC\tSample App A\tSample Dev\tJP\t3.14\tUSD
-2026-01-19 16:33:28 UTC\t2026-01-23 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2026-01-20 09:45:55 UTC\t2026-01-24 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-20 14:22:33 UTC\t2026-01-24 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.07\tUSD
-2026-01-21 10:55:11 UTC\t2026-01-25 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-21 15:17:44 UTC\t2026-01-25 06:00:00 UTC\tSample App A\tSample Dev\tFR\t3.70\tUSD
-2026-01-22 09:33:22 UTC\t2026-01-26 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.79\tUSD
-2026-01-22 14:45:55 UTC\t2026-01-26 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2026-01-23 11:28:17 UTC\t2026-01-27 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-23 16:55:33 UTC\t2026-01-27 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.90\tUSD
-2026-01-24 10:17:44 UTC\t2026-01-28 06:00:00 UTC\tSample App A\tSample Dev\tCA\t4.00\tUSD
-2026-01-24 15:33:22 UTC\t2026-01-28 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-25 09:45:11 UTC\t2026-01-29 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.10\tUSD
-2026-01-25 14:22:55 UTC\t2026-01-29 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-26 10:55:28 UTC\t2026-01-30 06:00:00 UTC\tSample App B\tSample Dev\tGB\t3.78\tUSD
-2026-01-26 15:17:33 UTC\t2026-01-30 06:00:00 UTC\tSample App A\tSample Dev\tJP\t3.17\tUSD
-2026-01-27 11:33:44 UTC\t2026-01-31 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-27 16:45:22 UTC\t2026-01-31 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.87\tUSD
-2026-01-28 09:28:55 UTC\t2026-02-01 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-28 14:55:17 UTC\t2026-02-01 06:00:00 UTC\tSample App A\tSample Dev\tFR\t3.71\tUSD
-2026-01-29 10:17:33 UTC\t2026-02-02 06:00:00 UTC\tSample App A\tSample Dev\tCA\t4.03\tUSD
-2026-01-29 15:33:44 UTC\t2026-02-02 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tUSD
-2026-01-30 11:45:22 UTC\t2026-02-03 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD
-2026-01-30 16:28:55 UTC\t2026-02-03 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.05\tUSD
-2026-01-31 09:55:17 UTC\t2026-02-04 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.81\tUSD
-2026-01-31 14:17:33 UTC\t2026-02-04 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tUSD`;
+2025-12-01 09:15:22 UTC\t2025-12-03 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-01 14:22:11 UTC\t2025-12-03 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.78\tEUR
+2025-12-02 08:45:33 UTC\t2025-12-04 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2025-12-02 11:30:45 UTC\t2025-12-04 06:00:00 UTC\tSample App C\tSample Dev\tUS\t3.40\tEUR
+2025-12-02 16:20:18 UTC\t2025-12-04 06:00:00 UTC\tSample App C\tSample Dev\tDE\t3.82\tEUR
+2025-12-03 10:11:55 UTC\t2025-12-05 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.05\tEUR
+2025-12-03 19:44:02 UTC\t2025-12-05 06:00:00 UTC\tSample App C\tSample Dev\tCA\t3.95\tEUR
+2025-12-04 07:33:28 UTC\t2025-12-06 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-04 12:15:44 UTC\t2025-12-06 06:00:00 UTC\tSample App B\tSample Dev\tFR\t3.71\tEUR
+2025-12-05 08:22:17 UTC\t2025-12-08 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-05 15:40:33 UTC\t2025-12-08 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.85\tEUR
+2025-12-05 21:55:09 UTC\t2025-12-08 06:00:00 UTC\tSample App C\tSample Dev\tUS\t3.40\tEUR
+2025-12-06 10:28:41 UTC\t2025-12-09 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2025-12-07 09:17:55 UTC\t2025-12-10 06:00:00 UTC\tSample App A\tSample Dev\tJP\t3.12\tEUR
+2025-12-07 14:33:22 UTC\t2025-12-10 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-08 11:45:18 UTC\t2025-12-11 06:00:00 UTC\tSample App B\tSample Dev\tGB\t3.76\tEUR
+2025-12-08 16:22:05 UTC\t2025-12-11 06:00:00 UTC\tSample App C\tSample Dev\tDE\t3.88\tEUR
+2025-12-09 08:55:33 UTC\t2025-12-12 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-09 13:40:27 UTC\t2025-12-12 06:00:00 UTC\tSample App A\tSample Dev\tCA\t4.02\tEUR
+2025-12-10 10:15:44 UTC\t2025-12-13 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-10 17:28:11 UTC\t2025-12-13 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2025-12-11 09:33:55 UTC\t2025-12-14 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.11\tEUR
+2025-12-12 08:17:22 UTC\t2025-12-15 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-12 14:45:09 UTC\t2025-12-15 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.79\tEUR
+2025-12-12 19:22:33 UTC\t2025-12-15 06:00:00 UTC\tSample App B\tSample Dev\tDE\t3.84\tEUR
+2025-12-13 11:55:17 UTC\t2025-12-16 06:00:00 UTC\tSample App C\tSample Dev\tUS\t3.40\tEUR
+2025-12-14 10:28:44 UTC\t2025-12-17 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-14 15:33:28 UTC\t2025-12-17 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-15 09:17:55 UTC\t2025-12-18 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.87\tEUR
+2025-12-15 14:40:11 UTC\t2025-12-18 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2025-12-16 08:22:33 UTC\t2025-12-19 06:00:00 UTC\tSample App A\tSample Dev\tFR\t3.68\tEUR
+2025-12-16 12:55:47 UTC\t2025-12-19 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-17 10:33:22 UTC\t2025-12-20 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-17 16:17:09 UTC\t2025-12-20 06:00:00 UTC\tSample App B\tSample Dev\tCH\t4.08\tEUR
+2025-12-18 09:45:55 UTC\t2025-12-21 06:00:00 UTC\tSample App A\tSample Dev\tCA\t3.98\tEUR
+2025-12-18 14:28:33 UTC\t2025-12-21 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-19 11:17:22 UTC\t2025-12-22 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.81\tEUR
+2025-12-19 15:55:44 UTC\t2025-12-22 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2025-12-20 08:33:17 UTC\t2025-12-23 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-20 13:40:28 UTC\t2025-12-23 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.83\tEUR
+2025-12-21 10:22:55 UTC\t2025-12-24 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-22 09:17:33 UTC\t2025-12-26 06:00:00 UTC\tSample App A\tSample Dev\tJP\t3.15\tEUR
+2025-12-22 14:45:11 UTC\t2025-12-26 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-22 18:28:44 UTC\t2025-12-26 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2025-12-23 11:55:22 UTC\t2025-12-27 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.02\tEUR
+2025-12-24 08:33:55 UTC\t2025-12-28 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-24 15:17:09 UTC\t2025-12-28 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.74\tEUR
+2025-12-26 10:45:33 UTC\t2025-12-29 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-26 14:22:17 UTC\t2025-12-29 06:00:00 UTC\tSample App B\tSample Dev\tDE\t3.86\tEUR
+2025-12-27 09:55:44 UTC\t2025-12-30 06:00:00 UTC\tSample App A\tSample Dev\tCA\t4.05\tEUR
+2025-12-27 16:33:28 UTC\t2025-12-30 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-28 11:17:55 UTC\t2025-12-31 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-28 15:40:22 UTC\t2025-12-31 06:00:00 UTC\tSample App A\tSample Dev\tFR\t3.72\tEUR
+2025-12-29 10:28:33 UTC\t2026-01-02 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.89\tEUR
+2025-12-29 14:55:11 UTC\t2026-01-02 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2025-12-30 08:45:44 UTC\t2026-01-03 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-30 13:22:09 UTC\t2026-01-03 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.08\tEUR
+2025-12-31 10:17:55 UTC\t2026-01-04 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2025-12-31 15:33:28 UTC\t2026-01-04 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.77\tEUR
+2026-01-01 11:45:22 UTC\t2026-01-05 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-01 16:28:55 UTC\t2026-01-05 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-02 09:55:33 UTC\t2026-01-06 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.84\tEUR
+2026-01-02 14:17:44 UTC\t2026-01-06 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2026-01-03 10:33:17 UTC\t2026-01-07 06:00:00 UTC\tSample App A\tSample Dev\tCA\t3.99\tEUR
+2026-01-03 15:45:28 UTC\t2026-01-07 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-03 19:22:55 UTC\t2026-01-07 06:00:00 UTC\tSample App A\tSample Dev\tJP\t3.18\tEUR
+2026-01-04 08:55:11 UTC\t2026-01-08 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-04 13:17:33 UTC\t2026-01-08 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.12\tEUR
+2026-01-04 17:40:44 UTC\t2026-01-08 06:00:00 UTC\tSample App B\tSample Dev\tGB\t3.75\tEUR
+2026-01-05 10:28:22 UTC\t2026-01-09 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-05 14:55:55 UTC\t2026-01-09 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.86\tEUR
+2026-01-06 09:33:17 UTC\t2026-01-10 06:00:00 UTC\tSample App A\tSample Dev\tFR\t3.69\tEUR
+2026-01-06 15:17:28 UTC\t2026-01-10 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-07 11:45:44 UTC\t2026-01-11 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-07 16:22:33 UTC\t2026-01-11 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2026-01-08 10:55:11 UTC\t2026-01-12 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.80\tEUR
+2026-01-08 14:33:55 UTC\t2026-01-12 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-08 18:17:22 UTC\t2026-01-12 06:00:00 UTC\tSample App A\tSample Dev\tCA\t4.01\tEUR
+2026-01-09 09:45:33 UTC\t2026-01-13 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-09 13:28:44 UTC\t2026-01-13 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.91\tEUR
+2026-01-10 10:17:55 UTC\t2026-01-14 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.06\tEUR
+2026-01-10 15:55:22 UTC\t2026-01-14 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2026-01-11 11:33:17 UTC\t2026-01-15 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-11 16:45:28 UTC\t2026-01-15 06:00:00 UTC\tSample App A\tSample Dev\tJP\t3.21\tEUR
+2026-01-12 09:22:55 UTC\t2026-01-16 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-12 14:17:33 UTC\t2026-01-16 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.82\tEUR
+2026-01-12 18:40:11 UTC\t2026-01-16 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.88\tEUR
+2026-01-13 10:55:44 UTC\t2026-01-17 06:00:00 UTC\tSample App B\tSample Dev\tCA\t3.96\tEUR
+2026-01-14 09:33:22 UTC\t2026-01-18 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-14 15:17:55 UTC\t2026-01-18 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-15 11:45:33 UTC\t2026-01-19 06:00:00 UTC\tSample App A\tSample Dev\tFR\t3.73\tEUR
+2026-01-15 16:28:17 UTC\t2026-01-19 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.09\tEUR
+2026-01-16 10:22:44 UTC\t2026-01-20 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-16 14:55:28 UTC\t2026-01-20 06:00:00 UTC\tSample App B\tSample Dev\tDE\t3.83\tEUR
+2026-01-17 09:17:55 UTC\t2026-01-21 06:00:00 UTC\tSample App A\tSample Dev\tCA\t4.04\tEUR
+2026-01-17 13:33:11 UTC\t2026-01-21 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-17 17:45:33 UTC\t2026-01-21 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.76\tEUR
+2026-01-18 10:28:22 UTC\t2026-01-22 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-18 15:55:44 UTC\t2026-01-22 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.85\tEUR
+2026-01-19 11:17:17 UTC\t2026-01-23 06:00:00 UTC\tSample App A\tSample Dev\tJP\t3.14\tEUR
+2026-01-19 16:33:28 UTC\t2026-01-23 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2026-01-20 09:45:55 UTC\t2026-01-24 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-20 14:22:33 UTC\t2026-01-24 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.07\tEUR
+2026-01-21 10:55:11 UTC\t2026-01-25 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-21 15:17:44 UTC\t2026-01-25 06:00:00 UTC\tSample App A\tSample Dev\tFR\t3.70\tEUR
+2026-01-22 09:33:22 UTC\t2026-01-26 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.79\tEUR
+2026-01-22 14:45:55 UTC\t2026-01-26 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2026-01-23 11:28:17 UTC\t2026-01-27 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-23 16:55:33 UTC\t2026-01-27 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.90\tEUR
+2026-01-24 10:17:44 UTC\t2026-01-28 06:00:00 UTC\tSample App A\tSample Dev\tCA\t4.00\tEUR
+2026-01-24 15:33:22 UTC\t2026-01-28 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-25 09:45:11 UTC\t2026-01-29 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.10\tEUR
+2026-01-25 14:22:55 UTC\t2026-01-29 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-26 10:55:28 UTC\t2026-01-30 06:00:00 UTC\tSample App B\tSample Dev\tGB\t3.78\tEUR
+2026-01-26 15:17:33 UTC\t2026-01-30 06:00:00 UTC\tSample App A\tSample Dev\tJP\t3.17\tEUR
+2026-01-27 11:33:44 UTC\t2026-01-31 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-27 16:45:22 UTC\t2026-01-31 06:00:00 UTC\tSample App A\tSample Dev\tDE\t3.87\tEUR
+2026-01-28 09:28:55 UTC\t2026-02-01 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-28 14:55:17 UTC\t2026-02-01 06:00:00 UTC\tSample App A\tSample Dev\tFR\t3.71\tEUR
+2026-01-29 10:17:33 UTC\t2026-02-02 06:00:00 UTC\tSample App A\tSample Dev\tCA\t4.03\tEUR
+2026-01-29 15:33:44 UTC\t2026-02-02 06:00:00 UTC\tSample App B\tSample Dev\tUS\t3.40\tEUR
+2026-01-30 11:45:22 UTC\t2026-02-03 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+2026-01-30 16:28:55 UTC\t2026-02-03 06:00:00 UTC\tSample App A\tSample Dev\tCH\t4.05\tEUR
+2026-01-31 09:55:17 UTC\t2026-02-04 06:00:00 UTC\tSample App A\tSample Dev\tGB\t3.81\tEUR
+2026-01-31 14:17:33 UTC\t2026-02-04 06:00:00 UTC\tSample App A\tSample Dev\tUS\t3.40\tEUR
+
+App ID\tTitle\tNumber of Returns
+00000000-aaaa-0000-0000-000000000001\tSample App A\t2
+00000000-cccc-0000-0000-000000000003\tSample App C\t1`;
     const parsed = parseCSV(sampleCSV);
     setRawData(parsed);
+    setReturns(parseReturns(sampleCSV));
     setDebugInfo(`Loaded ${parsed.length} sample transactions`);
   };
 
@@ -620,13 +766,13 @@ export default function SkiPinDashboard() {
       {/* Header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px', flexWrap: 'wrap', gap: '12px', position: 'relative', zIndex: 1 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-          <div onClick={() => setRawData([])} style={{ display: 'flex', gap: '6px', alignItems: 'center', cursor: 'pointer' }}>
+          <div onClick={() => { setRawData([]); setReturns([]); }} style={{ display: 'flex', gap: '6px', alignItems: 'center', cursor: 'pointer' }}>
             <div style={{ width: '24px', height: '24px', borderRadius: '50%', background: PISTE.green }} />
             <div style={{ width: '24px', height: '24px', borderRadius: '4px', background: PISTE.blue }} />
             <div style={{ width: '24px', height: '24px', borderRadius: '4px', background: PISTE.orange, transform: 'rotate(45deg)' }} />
           </div>
           <div>
-            <h1 onClick={() => setRawData([])} style={{ fontSize: '24px', fontWeight: '700', margin: 0, letterSpacing: '-0.5px', color: PISTE.white, cursor: 'pointer' }}>CIQ Sales Dashboard</h1>
+            <h1 onClick={() => { setRawData([]); setReturns([]); }} style={{ fontSize: '24px', fontWeight: '700', margin: 0, letterSpacing: '-0.5px', color: PISTE.white, cursor: 'pointer' }}>CIQ Sales Dashboard</h1>
             <p style={{ color: PISTE.slate, margin: 0, fontSize: '12px' }}>
               {selectedApp !== 'all' && stats.appList.find(a => a.id === selectedApp)?.title && (
                 <span style={{ color: PISTE.blue }}>
@@ -651,6 +797,16 @@ export default function SkiPinDashboard() {
               ))}
             </select>
           )}
+          <label
+            title={baselineData.length ? `Baseline: ${baselineData.length} transactions — click to replace` : 'Upload an earlier CSV to diff against the current one'}
+            style={{ padding: '8px 14px', background: comparison ? PISTE.orange : 'transparent', border: `1px solid ${PISTE.orange}`, borderRadius: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: '600', color: comparison ? PISTE.white : PISTE.orange, display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+            <input type="file" accept=".csv,.tsv,.txt" onChange={handleBaselineUpload} style={{ display: 'none' }} />
+            ⇄ {comparison ? 'Compared' : 'Compare…'}
+          </label>
+          {comparison && (
+            <button onClick={() => setBaselineData([])} title="Clear baseline"
+              style={{ padding: '8px 10px', background: 'transparent', border: `1px solid ${PISTE.slate}`, borderRadius: '8px', color: PISTE.slate, cursor: 'pointer', fontSize: '12px', lineHeight: 1 }}>×</button>
+          )}
           <label style={{ padding: '8px 16px', background: PISTE.green, border: 'none', borderRadius: '8px', cursor: 'pointer', fontSize: '12px', fontWeight: '600', color: PISTE.white }}>
             <input type="file" accept=".csv,.tsv,.txt" onChange={handleFileUpload} style={{ display: 'none' }} />
             ↑ Import
@@ -661,10 +817,11 @@ export default function SkiPinDashboard() {
       {/* Key Metrics */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 150px), 1fr))', gap: '10px', marginBottom: '16px', position: 'relative', zIndex: 1 }}>
         {[
-          { label: 'Revenue', value: `$${stats.totalRevenue.toFixed(2)}`, color: PISTE.green },
+          { label: 'Revenue', value: `€${stats.totalRevenue.toFixed(2)}`, color: PISTE.green },
           { label: 'Sales', value: stats.totalSales, color: PISTE.blue },
-          { label: 'Avg/Sale', value: `$${stats.avgSale.toFixed(2)}`, color: PISTE.orange },
-          { label: 'Countries', value: stats.countryData.length, color: PISTE.white }
+          { label: 'Avg/Sale', value: `€${stats.avgSale.toFixed(2)}`, color: PISTE.orange },
+          { label: 'Countries', value: stats.countryData.length, color: PISTE.white },
+          ...(returnStats ? [{ label: 'Returns', value: returnStats.totalReturns, color: PISTE.red }] : [])
         ].map((stat, i) => (
           <div key={i} className="card stat-card" style={{ padding: '14px' }}>
             <p style={{ color: PISTE.slate, fontSize: '10px', margin: '0 0 4px', textTransform: 'uppercase', letterSpacing: '1px', fontWeight: '600' }}>{stat.label}</p>
@@ -677,28 +834,131 @@ export default function SkiPinDashboard() {
       {stats.hasMultipleApps && selectedApp === 'all' && (
         <div className="card" style={{ marginBottom: '16px', border: `1px solid ${PISTE.blue}30` }}>
           <h3 style={{ margin: '0 0 12px', fontSize: '14px', fontWeight: '600', color: PISTE.white }}>Revenue by App</h3>
-          <div style={{ width: '100%', overflowX: 'auto' }}>
-            <ResponsiveContainer width="100%" height={Math.max(160, stats.appList.length * 36)}>
-              <BarChart data={stats.appList} layout="vertical" margin={{ left: 10, right: 10, top: 5, bottom: 5 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" />
-                <XAxis type="number" stroke={PISTE.slate} fontSize={10} tickFormatter={v => `$${v}`} />
-                <YAxis type="category" dataKey="title" stroke="#64748b" fontSize={10} width={100} tickFormatter={t => t.length > 15 ? t.substring(0, 15) + '...' : t} />
-                <Tooltip contentStyle={{ background: '#1e293b', border: '1px solid rgba(168, 85, 247, 0.3)', borderRadius: '12px', color: PISTE.white }} formatter={(v, name) => [name === 'revenue' ? `$${v.toFixed(2)}` : v, name === 'revenue' ? 'Revenue' : 'Sales']} />
-                <Bar dataKey="revenue" fill="#a78bfa" radius={[0, 6, 6, 0]} name="revenue" />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+          <ResponsiveContainer width="100%" height={Math.max(160, stats.appList.length * 36)}>
+            <BarChart data={stats.appList} layout="vertical" margin={{ left: 10, right: 10, top: 5, bottom: 5 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" />
+              <XAxis type="number" stroke={PISTE.slate} fontSize={10} tickFormatter={v => `€${v}`} />
+              <YAxis type="category" dataKey="title" stroke="#64748b" fontSize={10} width={100} tickFormatter={t => t.length > 15 ? t.substring(0, 15) + '...' : t} />
+              <Tooltip contentStyle={{ background: '#1e293b', border: '1px solid rgba(168, 85, 247, 0.3)', borderRadius: '12px', color: PISTE.white }} formatter={(v, name) => [name === 'revenue' ? `€${v.toFixed(2)}` : v, name === 'revenue' ? 'Revenue' : 'Sales']} />
+              <Bar dataKey="revenue" fill="#a78bfa" radius={[0, 6, 6, 0]} name="revenue" />
+            </BarChart>
+          </ResponsiveContainer>
           <div style={{ display: 'grid', gap: '8px', marginTop: '12px', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))' }}>
-            {stats.appList.slice(0, 4).map((app) => (
+            {stats.appList.map((app) => (
               <div key={app.id} onClick={() => setSelectedApp(app.id)}
                 style={{ padding: '12px', background: 'rgba(255,255,255,0.03)', borderRadius: '10px', cursor: 'pointer', border: '1px solid rgba(255,255,255,0.05)' }}>
                 <div style={{ fontSize: '12px', fontWeight: '500', color: '#e2e8f0', marginBottom: '4px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{app.title}</div>
                 <div style={{ display: 'flex', gap: '12px', fontSize: '11px', color: '#94a3b8' }}>
-                  <span><span style={{ color: '#a78bfa', fontWeight: '600' }}>${app.revenue.toFixed(2)}</span></span>
+                  <span><span style={{ color: '#a78bfa', fontWeight: '600' }}>€{app.revenue.toFixed(2)}</span></span>
                   <span><span style={{ color: '#60a5fa', fontWeight: '600' }}>{app.sales}</span> sales</span>
                 </div>
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {/* Returned Apps */}
+      {returnStats && returnStats.apps.length > 0 && (
+        <div className="card" style={{ marginBottom: '16px', border: `1px solid ${PISTE.red}40` }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '12px', gap: '8px', flexWrap: 'wrap' }}>
+            <h3 style={{ margin: 0, fontSize: '14px', fontWeight: '600', color: PISTE.white }}>Returned Apps</h3>
+            <span style={{ fontSize: '11px', color: PISTE.slate, fontFamily: "'JetBrains Mono', monospace" }}>
+              {returnStats.totalReturns} return{returnStats.totalReturns === 1 ? '' : 's'} across {returnStats.apps.length} app{returnStats.apps.length === 1 ? '' : 's'}
+            </span>
+          </div>
+          <ResponsiveContainer width="100%" height={Math.max(140, returnStats.apps.length * 34)}>
+            <BarChart data={returnStats.apps} layout="vertical" margin={{ left: 10, right: 10, top: 5, bottom: 5 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" />
+              <XAxis type="number" stroke={PISTE.slate} fontSize={10} allowDecimals={false} />
+              <YAxis type="category" dataKey="title" stroke="#64748b" fontSize={10} width={100} tickFormatter={t => t.length > 15 ? t.substring(0, 15) + '...' : t} />
+              <Tooltip contentStyle={{ background: PISTE.dark, border: `1px solid ${PISTE.red}40`, borderRadius: '12px', color: PISTE.white }}
+                formatter={(v, n, p) => [p.payload.rate != null ? `${v} return${v === 1 ? '' : 's'} · ${p.payload.rate.toFixed(1)}% of ${p.payload.sales} sales` : `${v} return${v === 1 ? '' : 's'}`, 'Returns']} />
+              <Bar dataKey="count" fill={PISTE.red} radius={[0, 6, 6, 0]} name="count" />
+            </BarChart>
+          </ResponsiveContainer>
+          <div style={{ display: 'grid', gap: '8px', marginTop: '12px', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))' }}>
+            {returnStats.apps.map((app) => (
+              <div key={app.title} style={{ padding: '12px', background: 'rgba(255,255,255,0.03)', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.05)' }}>
+                <div style={{ fontSize: '12px', fontWeight: '500', color: '#e2e8f0', marginBottom: '4px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{app.title}</div>
+                <div style={{ display: 'flex', gap: '12px', fontSize: '11px', color: '#94a3b8' }}>
+                  <span><span style={{ color: PISTE.red, fontWeight: '600' }}>{app.count}</span> return{app.count === 1 ? '' : 's'}</span>
+                  {app.rate != null && (
+                    <span><span style={{ color: app.rate >= 5 ? PISTE.red : PISTE.orange, fontWeight: '600' }}>{app.rate.toFixed(1)}%</span> rate</span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Comparison vs Baseline */}
+      {comparison && (
+        <div className="card" style={{ marginBottom: '16px', border: `1px solid ${PISTE.orange}40` }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
+            <div>
+              <h3 style={{ margin: '0 0 4px', fontSize: '14px', fontWeight: '600', color: PISTE.white }}>Comparison vs Baseline</h3>
+              <p style={{ margin: 0, fontSize: '11px', color: PISTE.slate, lineHeight: 1.6 }}>
+                <span style={{ color: PISTE.slate }}>Baseline:</span> {comparison.base.firstDate || '—'} → {comparison.base.lastDate || '—'}
+                {' · '}<span style={{ fontFamily: "'JetBrains Mono', monospace" }}>{comparison.base.totalSales} sales · €{comparison.base.totalRevenue.toFixed(2)}</span>
+                <br/>
+                <span style={{ color: PISTE.slate }}>Current:</span> {comparison.curr.firstDate || '—'} → {comparison.curr.lastDate || '—'}
+                {' · '}<span style={{ fontFamily: "'JetBrains Mono', monospace" }}>{comparison.curr.totalSales} sales · €{comparison.curr.totalRevenue.toFixed(2)}</span>
+              </p>
+            </div>
+            <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
+              <div style={{ textAlign: 'right' }}>
+                <p style={{ margin: 0, fontSize: '10px', color: PISTE.slate, textTransform: 'uppercase', letterSpacing: '1px' }}>Δ Sales</p>
+                <p style={{ margin: 0, fontSize: '18px', fontWeight: '700', fontFamily: "'JetBrains Mono', monospace", color: comparison.deltaTotalSales >= 0 ? PISTE.green : PISTE.red }}>
+                  {comparison.deltaTotalSales >= 0 ? '+' : ''}{comparison.deltaTotalSales}
+                </p>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <p style={{ margin: 0, fontSize: '10px', color: PISTE.slate, textTransform: 'uppercase', letterSpacing: '1px' }}>Δ Revenue</p>
+                <p style={{ margin: 0, fontSize: '18px', fontWeight: '700', fontFamily: "'JetBrains Mono', monospace", color: comparison.deltaTotalRevenue >= 0 ? PISTE.green : PISTE.red }}>
+                  {comparison.deltaTotalRevenue >= 0 ? '+' : ''}€{comparison.deltaTotalRevenue.toFixed(2)}
+                </p>
+              </div>
+              {comparison.newApps > 0 && (
+                <div style={{ textAlign: 'right' }}>
+                  <p style={{ margin: 0, fontSize: '10px', color: PISTE.slate, textTransform: 'uppercase', letterSpacing: '1px' }}>New Apps</p>
+                  <p style={{ margin: 0, fontSize: '18px', fontWeight: '700', fontFamily: "'JetBrains Mono', monospace", color: PISTE.blue }}>{comparison.newApps}</p>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))', gap: '8px' }}>
+            {comparison.appDiffs.filter(d => d.deltaSales !== 0 || Math.abs(d.deltaRevenue) > 0.005).map(d => {
+              const positive = d.deltaSales > 0 || (d.deltaSales === 0 && d.deltaRevenue > 0);
+              const negative = d.deltaSales < 0 || (d.deltaSales === 0 && d.deltaRevenue < 0);
+              const accent = positive ? PISTE.green : negative ? PISTE.red : PISTE.slate;
+              return (
+                <div key={d.title} style={{ padding: '10px 12px', background: 'rgba(255,255,255,0.03)', borderRadius: '8px', border: `1px solid ${d.isNew ? PISTE.blue + '60' : 'rgba(255,255,255,0.05)'}` }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '4px', gap: '8px' }}>
+                    <span style={{ fontSize: '12px', fontWeight: '500', color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {d.title}
+                      {d.isNew && <span style={{ color: PISTE.blue, fontSize: '9px', marginLeft: '6px', padding: '1px 5px', border: `1px solid ${PISTE.blue}60`, borderRadius: '4px', verticalAlign: 'middle' }}>NEW</span>}
+                    </span>
+                    <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: '13px', fontWeight: '700', color: accent, flexShrink: 0 }}>
+                      {d.deltaSales > 0 ? '+' : ''}{d.deltaSales}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', fontSize: '10px', color: PISTE.slate, fontFamily: "'JetBrains Mono', monospace" }}>
+                    <span>{d.baselineSales} → {d.currentSales} sales</span>
+                    <span style={{ color: d.deltaRevenue > 0 ? PISTE.green : d.deltaRevenue < 0 ? PISTE.red : PISTE.slate }}>
+                      {d.deltaRevenue > 0 ? '+' : ''}€{d.deltaRevenue.toFixed(2)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+            {comparison.appDiffs.every(d => d.deltaSales === 0 && Math.abs(d.deltaRevenue) <= 0.005) && (
+              <div style={{ gridColumn: '1 / -1', padding: '14px', textAlign: 'center', fontSize: '12px', color: PISTE.slate }}>
+                No differences between baseline and current.
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -719,10 +979,10 @@ export default function SkiPinDashboard() {
               </defs>
               <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" />
               <XAxis dataKey="date" tickFormatter={formatDate} stroke={PISTE.slate} fontSize={10} />
-              <YAxis yAxisId="left" stroke={PISTE.green} fontSize={10} tickFormatter={v => `$${v}`} />
+              <YAxis yAxisId="left" stroke={PISTE.green} fontSize={10} tickFormatter={v => `€${v}`} />
               <YAxis yAxisId="right" orientation="right" stroke={PISTE.blue} fontSize={10} />
               <Tooltip contentStyle={{ background: PISTE.dark, border: '1px solid rgba(255,255,255,0.15)', borderRadius: '8px', color: PISTE.white }}
-                formatter={(value, name) => [name === 'cumRevenue' ? `$${value.toFixed(2)}` : value, name === 'cumRevenue' ? 'Revenue' : 'Sales']}
+                formatter={(value, name) => [name === 'cumRevenue' ? `€${value.toFixed(2)}` : value, name === 'cumRevenue' ? 'Revenue' : 'Sales']}
                 labelFormatter={formatDate} />
               <Area yAxisId="left" type="monotone" dataKey="cumRevenue" stroke={PISTE.green} strokeWidth={2} fill="url(#gradientRevenue)" />
               <Line yAxisId="right" type="monotone" dataKey="cumSales" stroke={PISTE.blue} strokeWidth={2} dot={false} />
@@ -760,7 +1020,7 @@ export default function SkiPinDashboard() {
                 </Pie>
                 <Tooltip contentStyle={{ background: PISTE.dark, border: '1px solid rgba(255,255,255,0.15)', borderRadius: '8px', color: PISTE.white }}
                   labelStyle={{ color: PISTE.white }} itemStyle={{ color: PISTE.white }}
-                  formatter={(v, n, p) => [`${v} sales ($${p.payload.revenue.toFixed(2)})`, p.payload.name]} />
+                  formatter={(v, n, p) => [`${v} sales (€${p.payload.revenue.toFixed(2)})`, p.payload.name]} />
               </PieChart>
             </ResponsiveContainer>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '4px', maxHeight: '120px', overflowY: 'auto' }}>
@@ -785,9 +1045,9 @@ export default function SkiPinDashboard() {
             <BarChart data={stats.weeklyData}>
               <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" />
               <XAxis dataKey="week" tickFormatter={formatDateSafe} stroke={PISTE.slate} fontSize={10} />
-              <YAxis stroke={PISTE.slate} fontSize={10} tickFormatter={v => `$${v}`} />
+              <YAxis stroke={PISTE.slate} fontSize={10} tickFormatter={v => `€${v}`} />
               <Tooltip contentStyle={{ background: PISTE.dark, border: '1px solid rgba(255,255,255,0.15)', borderRadius: '8px', color: PISTE.white }}
-                formatter={(v) => [`$${v.toFixed(2)}`, 'Revenue']}
+                formatter={(v) => [`€${v.toFixed(2)}`, 'Revenue']}
                 labelFormatter={(w) => {
                   const match = w.match(/(\d{4})-(\d{2})-(\d{2})/);
                   if (!match) return w;
@@ -847,7 +1107,7 @@ export default function SkiPinDashboard() {
                 </div>
                 <div style={{ textAlign: 'right' }}>
                   <p style={{ margin: 0, fontSize: '10px', color: PISTE.slate, textTransform: 'uppercase', letterSpacing: '1px' }}>Revenue</p>
-                  <p style={{ margin: 0, fontSize: '18px', fontWeight: '700', fontFamily: "'JetBrains Mono', monospace", color: PISTE.green }}>+${stats.forecastSummary.projectedRevenue}</p>
+                  <p style={{ margin: 0, fontSize: '18px', fontWeight: '700', fontFamily: "'JetBrains Mono', monospace", color: PISTE.green }}>+€{stats.forecastSummary.projectedRevenue}</p>
                 </div>
               </div>
             </div>
@@ -866,11 +1126,11 @@ export default function SkiPinDashboard() {
                 </defs>
                 <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" />
                 <XAxis dataKey="date" tickFormatter={formatDateSafe} stroke={PISTE.slate} fontSize={9} interval={5} />
-                <YAxis yAxisId="revenue" stroke={PISTE.green} fontSize={10} tickFormatter={v => `$${Math.round(v)}`} />
+                <YAxis yAxisId="revenue" stroke={PISTE.green} fontSize={10} tickFormatter={v => `€${Math.round(v)}`} />
                 <YAxis yAxisId="sales" orientation="right" stroke={PISTE.blue} fontSize={10} />
                 <Tooltip contentStyle={{ background: PISTE.dark, border: '1px solid rgba(255,255,255,0.15)', borderRadius: '8px', color: PISTE.white }}
                   formatter={(value, name) => {
-                    if (name === 'cumRevenue') return [`$${value.toFixed(2)}`, 'Revenue'];
+                    if (name === 'cumRevenue') return [`€${value.toFixed(2)}`, 'Revenue'];
                     if (name === 'cumSales') return [Math.round(value), 'Sales'];
                     return [value, name];
                   }}
